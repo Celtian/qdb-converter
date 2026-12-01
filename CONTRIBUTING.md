@@ -4,7 +4,7 @@ Thanks for improving QDB Converter.
 
 ## Prerequisites
 
-- Bun 1.3.14
+- Bun 1.4.5
 - Node.js 24.18 or newer, but earlier than Node.js 25
 - WSLg or a native Linux desktop for Linux development
 - Windows or the Windows CI runner for supported release artifacts

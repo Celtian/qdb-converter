@@ -320,7 +320,9 @@ const runImportWorker = (
         }
       },
     );
-    worker.on('error', (error) => finish({ status: 'failed', message: error.message }));
+    worker.on('error', (error) =>
+      finish({ status: 'failed', message: error instanceof Error ? error.message : String(error) }),
+    );
     worker.on('exit', (code) => {
       if (!settled)
         finish(
