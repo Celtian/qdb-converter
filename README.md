@@ -70,7 +70,7 @@ packaging icon. Update the canonical artwork there before refreshing these asset
 
 Requirements:
 
-- [Bun](https://bun.sh/) 1.3.14.
+- [Bun](https://bun.sh/) 1.4.5.
 - Node.js 24.18 or newer, but earlier than Node.js 25.
 
 ```sh

@@ -100,7 +100,9 @@ const runWorker = (
         else if (message.type === 'failed') finish({ status: 'failed', message: message.message });
       },
     );
-    worker.on('error', (error) => finish({ status: 'failed', message: error.message }));
+    worker.on('error', (error) =>
+      finish({ status: 'failed', message: error instanceof Error ? error.message : String(error) }),
+    );
     worker.on('exit', (code) => {
       if (!settled)
         finish(
@@ -111,33 +113,34 @@ const runWorker = (
     });
   });
 
-const validateRequest = (request: PlayernameRunRequest): void => {
-  if (!request || typeof request !== 'object') throw new Error('Invalid Playernames request.');
-  validateId(request.requestId);
-  validateId(request.datasetId);
-  if (request.datasetKind !== 'imported' && request.datasetKind !== 'converted')
-    throw new Error('Choose a dataset type.');
-  if (
-    !request.operations ||
-    typeof request.operations.minimize !== 'boolean' ||
-    typeof request.operations.removeUnused !== 'boolean' ||
-    (!request.operations.minimize && !request.operations.removeUnused)
-  )
-    throw new Error('Choose at least one Playernames operation.');
-  if (
-    !request.output ||
-    (request.output.kind !== 'overwrite' && request.output.kind !== 'new-converted')
-  )
-    throw new Error('Choose an output destination.');
+const validateOperations = (operations: PlayernameRunRequest['operations']): void => {
+  const invalid = () => new Error('Choose at least one Playernames operation.');
+  if (!operations) throw invalid();
+  if (typeof operations.minimize !== 'boolean') throw invalid();
+  if (typeof operations.removeUnused !== 'boolean') throw invalid();
+  if (!operations.minimize && !operations.removeUnused) throw invalid();
 };
 
-const validateAnalysisRequest = (request: PlayernameAnalysisRequest): void => {
-  if (!request || typeof request !== 'object')
-    throw new Error('Invalid Playernames analysis request.');
+const validateOutput = (output: PlayernameRunRequest['output']): void => {
+  if (!output) throw new Error('Choose an output destination.');
+  if (output.kind === 'overwrite') return;
+  if (output.kind === 'new-converted') return;
+  throw new Error('Choose an output destination.');
+};
+
+const validateRequest = (request: PlayernameRunRequest): void => {
+  validateDatasetRequest(request, 'Invalid Playernames request.');
+  validateOperations(request.operations);
+  validateOutput(request.output);
+};
+
+const validateDatasetRequest = (request: PlayernameAnalysisRequest, message: string): void => {
+  if (!request || typeof request !== 'object') throw new Error(message);
   validateId(request.requestId);
   validateId(request.datasetId);
-  if (request.datasetKind !== 'imported' && request.datasetKind !== 'converted')
-    throw new Error('Choose a dataset type.');
+  if (request.datasetKind === 'imported') return;
+  if (request.datasetKind === 'converted') return;
+  throw new Error('Choose a dataset type.');
 };
 
 export const analyzePlayernames = async (
@@ -145,7 +148,7 @@ export const analyzePlayernames = async (
   request: PlayernameAnalysisRequest,
 ): Promise<PlayernameAnalysisResult> => {
   trustedSender(event);
-  validateAnalysisRequest(request);
+  validateDatasetRequest(request, 'Invalid Playernames analysis request.');
   if (activeAnalysisWorker) throw new Error('Another Playernames analysis is already running.');
   const dataset =
     request.datasetKind === 'imported'
@@ -190,7 +193,9 @@ export const analyzePlayernames = async (
           finish({ status: 'failed', message: message.message, tables: message.tables });
       },
     );
-    worker.on('error', (error) => finish({ status: 'failed', message: error.message }));
+    worker.on('error', (error) =>
+      finish({ status: 'failed', message: error instanceof Error ? error.message : String(error) }),
+    );
     worker.on('exit', (code) => {
       if (!settled)
         finish(
@@ -223,30 +228,45 @@ export const analyzePlayernames = async (
   };
 };
 
+const terminateRequest = (
+  event: IpcMainInvokeEvent,
+  requestId: string,
+  active: { worker: Worker | undefined; requestId: string; cancelled: Set<string> },
+): Promise<number> | undefined => {
+  trustedSender(event);
+  validateId(requestId);
+  if (!active.worker) return undefined;
+  if (active.requestId !== requestId) return undefined;
+  active.cancelled.add(requestId);
+  return active.worker.terminate();
+};
+
 export const cancelPlayernameAnalysis = async (
   event: IpcMainInvokeEvent,
   requestId: string,
 ): Promise<boolean> => {
-  trustedSender(event);
-  validateId(requestId);
-  if (!activeAnalysisWorker || activeAnalysisRequestId !== requestId) return false;
-  cancelledAnalysisRequests.add(requestId);
-  await activeAnalysisWorker.terminate();
+  const termination = terminateRequest(event, requestId, {
+    worker: activeAnalysisWorker,
+    requestId: activeAnalysisRequestId,
+    cancelled: cancelledAnalysisRequests,
+  });
+  if (!termination) return false;
+  await termination;
   return true;
 };
 
-export const runPlayername = async (
-  event: IpcMainInvokeEvent,
+interface PlayernameOutput {
+  id: string;
+  replacementId: string;
+  managedName: string;
+  stagingDirectory: string;
+  outputDirectory: string;
+}
+
+const prepareOutput = (
   request: PlayernameRunRequest,
-): Promise<PlayernameRunResult> => {
-  trustedSender(event);
-  validateRequest(request);
-  if (activeWorker) throw new Error('Another Playernames operation is already running.');
-  const dataset =
-    request.datasetKind === 'imported'
-      ? library.importedDataset(request.datasetId)
-      : library.convertedDataset(request.datasetId);
-  const overwrite = request.output.kind === 'overwrite';
+  dataset: ImportedDatasetRecord | ConvertedDatasetRecord,
+): PlayernameOutput => {
   let managedName = '';
   const id = randomUUID();
   const replacementId = randomUUID();
@@ -265,8 +285,85 @@ export const runPlayername = async (
     );
     outputDirectory =
       request.datasetKind === 'imported' ? join(stagingDirectory, 'text') : stagingDirectory;
-    await mkdir(stagingDirectory, { recursive: true });
   }
+
+  return { id, replacementId, managedName, stagingDirectory, outputDirectory };
+};
+
+const installOutput = (
+  request: PlayernameRunRequest,
+  dataset: ImportedDatasetRecord | ConvertedDatasetRecord,
+  output: PlayernameOutput,
+  summary: PlayernameSummary,
+): NonNullable<PlayernameRunResult['dataset']> => {
+  const { id, replacementId, managedName, stagingDirectory, outputDirectory } = output;
+  const removedRows = summary.totalRowsBefore - summary.totalRowsAfter;
+  const updatedAt = new Date().toISOString();
+  if (request.output.kind === 'overwrite') {
+    const installed =
+      request.datasetKind === 'imported'
+        ? library.replaceImported(
+            {
+              ...(dataset as ImportedDatasetRecord),
+              managedFormat: 'text-folder',
+              updatedAt,
+              rowCount: Math.max(0, dataset.rowCount - removedRows),
+              playernameSummary: summary,
+              snapshotDirectory: stagingDirectory,
+            },
+            replacementId,
+          )
+        : library.replaceConverted(
+            {
+              ...(dataset as ConvertedDatasetRecord),
+              resultKind: resultKind(request.operations),
+              updatedAt,
+              rowCount: Math.max(0, dataset.rowCount - removedRows),
+              playernameSummary: summary,
+              snapshotDirectory: stagingDirectory,
+            },
+            replacementId,
+          );
+    return installed;
+  }
+
+  const record: ConvertedDatasetRecord = {
+    id,
+    name: managedName,
+    resultKind: resultKind(request.operations),
+    sourceDatasetKind: request.datasetKind,
+    sourceDatasetId: dataset.id,
+    sourceDatasetName: dataset.name,
+    sourceVersion: dataset.fifaVersion,
+    fifaVersion: dataset.fifaVersion,
+    createdAt: updatedAt,
+    updatedAt,
+    status: 'available',
+    tableNames: [...dataset.tableNames],
+    tableCount: dataset.tableCount,
+    rowCount: Math.max(0, dataset.rowCount - removedRows),
+    tableSummaries: [],
+    playernameSummary: summary,
+    warnings: [],
+    snapshotDirectory: outputDirectory,
+  };
+  return library.installConverted(record);
+};
+
+export const runPlayername = async (
+  event: IpcMainInvokeEvent,
+  request: PlayernameRunRequest,
+): Promise<PlayernameRunResult> => {
+  trustedSender(event);
+  validateRequest(request);
+  if (activeWorker) throw new Error('Another Playernames operation is already running.');
+  const dataset =
+    request.datasetKind === 'imported'
+      ? library.importedDataset(request.datasetId)
+      : library.convertedDataset(request.datasetId);
+  const output = prepareOutput(request, dataset);
+  const { stagingDirectory, outputDirectory } = output;
+  if (request.output.kind === 'overwrite') await mkdir(stagingDirectory, { recursive: true });
 
   cancelledRequests.delete(request.requestId);
   try {
@@ -290,62 +387,7 @@ export const runPlayername = async (
       };
     }
 
-    const removedRows = workerResult.summary.totalRowsBefore - workerResult.summary.totalRowsAfter;
-    const updatedAt = new Date().toISOString();
-    if (overwrite) {
-      const installed =
-        request.datasetKind === 'imported'
-          ? library.replaceImported(
-              {
-                ...(dataset as ImportedDatasetRecord),
-                managedFormat: 'text-folder',
-                updatedAt,
-                rowCount: Math.max(0, dataset.rowCount - removedRows),
-                playernameSummary: workerResult.summary,
-                snapshotDirectory: stagingDirectory,
-              },
-              replacementId,
-            )
-          : library.replaceConverted(
-              {
-                ...(dataset as ConvertedDatasetRecord),
-                resultKind: resultKind(request.operations),
-                updatedAt,
-                rowCount: Math.max(0, dataset.rowCount - removedRows),
-                playernameSummary: workerResult.summary,
-                snapshotDirectory: stagingDirectory,
-              },
-              replacementId,
-            );
-      return {
-        sourceDatasetId: dataset.id,
-        status: 'completed',
-        dataset: installed,
-        summary: workerResult.summary,
-      };
-    }
-
-    const record: ConvertedDatasetRecord = {
-      id,
-      name: managedName,
-      resultKind: resultKind(request.operations),
-      sourceDatasetKind: request.datasetKind,
-      sourceDatasetId: dataset.id,
-      sourceDatasetName: dataset.name,
-      sourceVersion: dataset.fifaVersion,
-      fifaVersion: dataset.fifaVersion,
-      createdAt: updatedAt,
-      updatedAt,
-      status: 'available',
-      tableNames: [...dataset.tableNames],
-      tableCount: dataset.tableCount,
-      rowCount: Math.max(0, dataset.rowCount - removedRows),
-      tableSummaries: [],
-      playernameSummary: workerResult.summary,
-      warnings: [],
-      snapshotDirectory: outputDirectory,
-    };
-    const installed = library.installConverted(record);
+    const installed = installOutput(request, dataset, output, workerResult.summary);
     return {
       sourceDatasetId: dataset.id,
       status: 'completed',
@@ -372,10 +414,10 @@ export const runPlayername = async (
 };
 
 export const cancelPlayername = (event: IpcMainInvokeEvent, requestId: string): boolean => {
-  trustedSender(event);
-  validateId(requestId);
-  if (!activeWorker || activeRequestId !== requestId) return false;
-  cancelledRequests.add(requestId);
-  void activeWorker.terminate();
-  return true;
+  const termination = terminateRequest(event, requestId, {
+    worker: activeWorker,
+    requestId: activeRequestId,
+    cancelled: cancelledRequests,
+  });
+  return termination !== undefined;
 };

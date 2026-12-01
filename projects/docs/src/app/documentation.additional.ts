@@ -139,7 +139,7 @@ export const additionalDocumentationPages: readonly DocumentationPage[] = [
         { label: 'Read CONTRIBUTING.md', href: `${repository}/blob/master/CONTRIBUTING.md` },
       ],
       facts: [
-        { label: 'Bun', value: '1.3.14' },
+        { label: 'Bun', value: '1.4.5' },
         { label: 'Node.js', value: '24.18.x' },
         { label: 'Angular', value: '22' },
         { label: 'Electron', value: '43' },
